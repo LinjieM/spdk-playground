@@ -18,11 +18,27 @@
 
 #define IO_SIZE_BYTES 512
 #define DEFAULT_MSHR_THREADS 64
-#define DEFAULT_QPAIRS 4
-#define DEFAULT_QDEPTH 4
+#define DEFAULT_QPAIRS 8
+#define DEFAULT_QDEPTH 64
 #define DEFAULT_RUNTIME_SEC 30
 #define DEFAULT_PENDING_DEPTH (DEFAULT_QPAIRS*DEFAULT_QDEPTH*2)
 #define DEFAULT_WRITE_PCT 50
+
+/*
+ * Set to 0 to disable queue/timing monitor counters.
+ * Example: make CFLAGS+='-DENABLE_MONITOR_COUNTERS=0'
+ */
+#ifndef ENABLE_MONITOR_COUNTERS
+#define ENABLE_MONITOR_COUNTERS 0
+#endif
+
+#if ENABLE_MONITOR_COUNTERS
+#define MONITOR_ADD(counter, value) atomic_fetch_add(&(counter), (value))
+#define MONITOR_LOAD(counter) ((uint64_t)atomic_load(&(counter)))
+#else
+#define MONITOR_ADD(counter, value) do { (void)sizeof(counter); (void)(value); } while (0)
+#define MONITOR_LOAD(counter) (0ULL)
+#endif
 
 enum workload_type {
 	WORKLOAD_RANDREAD = 0,
@@ -119,17 +135,49 @@ struct bench_context {
 	atomic_bool dispatcher_done;
 	uint32_t round_robin_start;
 
+	atomic_ullong producer_pending_push_wait_ns;
+	atomic_ullong producer_pending_push_calls;
+	atomic_ullong dispatcher_pending_empty_polls;
+	atomic_ullong dispatcher_route_wait_ns;
+	atomic_ullong dispatcher_route_retries;
+	atomic_ullong qpair_inbound_empty_polls;
+	atomic_ullong qpair_submit_retry_ns;
+	atomic_ullong qpair_submit_retries;
+
 	struct timespec start_ts;
 	struct timespec end_ts;
 };
 
 static struct bench_context global_bench;
 
+static uint64_t
+monotonic_time_ns(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
 static double
 seconds_between(const struct timespec *start_ts, const struct timespec *end_ts)
 {
 	return (double)(end_ts->tv_sec - start_ts->tv_sec) +
 	       (double)(end_ts->tv_nsec - start_ts->tv_nsec) / 1e9;
+}
+
+static const char *
+workload_to_string(enum workload_type workload)
+{
+	switch (workload) {
+	case WORKLOAD_RANDREAD:
+		return "randread";
+	case WORKLOAD_RANDWRITE:
+		return "randwrite";
+	case WORKLOAD_RANDRW:
+		return "randrw";
+	default:
+		return "unknown";
+	}
 }
 
 static void
@@ -531,7 +579,12 @@ producer_main(void *arg)
 			request->is_write = (rand_r(&seed) % 100) < global_bench.options.write_pct;
 		}
 
-		request_queue_push_blocking(&global_bench.pending_requests, request);
+		{
+			uint64_t t0 = monotonic_time_ns();
+			request_queue_push_blocking(&global_bench.pending_requests, request);
+			MONITOR_ADD(global_bench.producer_pending_push_wait_ns, monotonic_time_ns() - t0);
+			MONITOR_ADD(global_bench.producer_pending_push_calls, 1);
+		}
 		atomic_fetch_add(&global_bench.produced_requests, 1);
 	}
 
@@ -554,12 +607,18 @@ dispatcher_main(void *arg)
 
 		request = request_queue_pop_nonblocking(&global_bench.pending_requests);
 		if (request == NULL) {
+			MONITOR_ADD(global_bench.dispatcher_pending_empty_polls, 1);
 			usleep(20);
 			continue;
 		}
 
-		while (pick_qpair_for_request(&global_bench, request) != 0) {
-			usleep(10);
+		{
+			uint64_t t0 = monotonic_time_ns();
+			while (pick_qpair_for_request(&global_bench, request) != 0) {
+				MONITOR_ADD(global_bench.dispatcher_route_retries, 1);
+				usleep(10);
+			}
+			MONITOR_ADD(global_bench.dispatcher_route_wait_ns, monotonic_time_ns() - t0);
 		}
 	}
 
@@ -578,12 +637,16 @@ qpair_main(void *arg)
 
 		if (pending_request == NULL) {
 			pending_request = request_queue_pop_nonblocking(&worker->inbound_requests);
+			if (pending_request == NULL) {
+				MONITOR_ADD(global_bench.qpair_inbound_empty_polls, 1);
+			}
 		}
 
 		if (pending_request != NULL && worker->free_slot_top > 0) {
 			int slot_id = worker->free_slot_ids[--worker->free_slot_top];
 			struct qpair_slot *slot = &worker->slot_array[slot_id];
 			int rc;
+			uint64_t t0 = monotonic_time_ns();
 
 			slot->request = pending_request;
 
@@ -605,6 +668,8 @@ qpair_main(void *arg)
 				slot->request = NULL;
 				worker->free_slot_ids[worker->free_slot_top++] = slot_id;
 				atomic_fetch_add(&global_bench.submit_failures, 1);
+				MONITOR_ADD(global_bench.qpair_submit_retries, 1);
+				MONITOR_ADD(global_bench.qpair_submit_retry_ns, monotonic_time_ns() - t0);
 				usleep(5);
 			}
 		}
@@ -648,6 +713,15 @@ main(int argc, char **argv)
 		usage(argv[0]);
 		return 1;
 	}
+	printf("Args: traddr=%s mshr=%d qpairs=%d qdepth=%d runtime=%ds pending=%d workload=%s write_pct=%d\n",
+	       global_bench.options.traddr[0] ? global_bench.options.traddr : "(first)",
+	       global_bench.options.mshr_threads,
+	       global_bench.options.qpairs,
+	       global_bench.options.qdepth,
+	       global_bench.options.runtime_sec,
+	       global_bench.options.pending_depth,
+	       workload_to_string(global_bench.options.workload),
+	       global_bench.options.write_pct);
 
 	spdk_env_opts_init(&env_opts);
 	env_opts.name = "run_microbench";
@@ -726,16 +800,48 @@ main(int argc, char **argv)
 
 	{
 		double runtime_sec = seconds_between(&global_bench.start_ts, &global_bench.end_ts);
+		double runtime_ms = runtime_sec * 1000.0;
 		uint64_t completed = 0;
 		uint64_t errors = 0;
+
+		#if ENABLE_MONITOR_COUNTERS
+		double producer_push_wait_ms;
+		double dispatcher_route_wait_ms;
+		double qpair_submit_retry_wait_ms;
+		#endif
+
 		for (i = 0; i < global_bench.options.qpairs; i++) {
 			completed += global_bench.qpair_workers[i].completed;
 			errors += global_bench.qpair_workers[i].errors;
 		}
-		printf("completed=%" PRIu64 " errors=%" PRIu64 " iops=%.2f bw=%.2f MiB/s\n",
+		
+		#if ENABLE_MONITOR_COUNTERS
+		producer_push_wait_ms = (double)MONITOR_LOAD(global_bench.producer_pending_push_wait_ns) / 1e6;
+		dispatcher_route_wait_ms = (double)MONITOR_LOAD(global_bench.dispatcher_route_wait_ns) / 1e6;
+		qpair_submit_retry_wait_ms = (double)MONITOR_LOAD(global_bench.qpair_submit_retry_ns) / 1e6;
+		#endif
+
+		printf("runtime: %.2lfs, completed=%" PRIu64 " errors=%" PRIu64 " iops=%.2f bw=%.2f MiB/s\n",
+			   runtime_sec,
 		       completed, errors,
 		       completed / runtime_sec,
 		       (completed * (double)IO_SIZE_BYTES) / (1024.0 * 1024.0 * runtime_sec));
+		#if ENABLE_MONITOR_COUNTERS
+		printf("QueueStats: prod_push_wait=%.3f ms (%.2f%%, %" PRIu64 " pushes), "
+		       "disp_empty_polls=%" PRIu64 ", disp_route_wait=%.3f ms (%.2f%%, retries=%" PRIu64 "), "
+		       "qpair_empty_polls=%" PRIu64 ", qpair_submit_retry_wait=%.3f ms (%.2f%%, retries=%" PRIu64 ")\n",
+		       producer_push_wait_ms,
+		       runtime_ms > 0.0 ? (producer_push_wait_ms * 100.0 / runtime_ms) : 0.0,
+		       MONITOR_LOAD(global_bench.producer_pending_push_calls),
+		       MONITOR_LOAD(global_bench.dispatcher_pending_empty_polls),
+		       dispatcher_route_wait_ms,
+		       runtime_ms > 0.0 ? (dispatcher_route_wait_ms * 100.0 / runtime_ms) : 0.0,
+		       MONITOR_LOAD(global_bench.dispatcher_route_retries),
+		       MONITOR_LOAD(global_bench.qpair_inbound_empty_polls),
+		       qpair_submit_retry_wait_ms,
+		       runtime_ms > 0.0 ? (qpair_submit_retry_wait_ms * 100.0 / runtime_ms) : 0.0,
+		       MONITOR_LOAD(global_bench.qpair_submit_retries));
+		#endif
 	}
 
 out:
