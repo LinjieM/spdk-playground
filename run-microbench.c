@@ -19,9 +19,9 @@
 #define IO_SIZE_BYTES 512
 #define DEFAULT_MSHR_THREADS 64
 #define DEFAULT_QPAIRS 4
-#define DEFAULT_QDEPTH 64
-#define DEFAULT_RUNTIME_SEC 10
-#define DEFAULT_PENDING_DEPTH 4096
+#define DEFAULT_QDEPTH 4
+#define DEFAULT_RUNTIME_SEC 30
+#define DEFAULT_PENDING_DEPTH (DEFAULT_QPAIRS*DEFAULT_QDEPTH*2)
 #define DEFAULT_WRITE_PCT 50
 
 enum workload_type {
@@ -29,6 +29,8 @@ enum workload_type {
 	WORKLOAD_RANDWRITE,
 	WORKLOAD_RANDRW,
 };
+
+#define DEFAULT_WORKLOAD WORKLOAD_RANDREAD
 
 struct bench_options {
 	int mshr_threads;
@@ -72,6 +74,7 @@ struct qpair_worker {
 	uint32_t worker_id;
 	struct spdk_nvme_qpair *qpair;
 	pthread_t thread;
+	bool thread_started;
 
 	// request queue for communication between dispatcher and this qpair worker thread
 	struct request_queue inbound_requests;
@@ -144,6 +147,11 @@ request_queue_destroy(struct request_queue *queue)
 {
 	struct io_request *request;
 	struct io_request *tmp;
+
+	/* Allow safe cleanup on partially initialized paths. */
+	if (queue->capacity == 0) {
+		return;
+	}
 
 	pthread_mutex_lock(&queue->mutex);
 	TAILQ_FOREACH_SAFE(request, &queue->head, link, tmp) {
@@ -403,6 +411,7 @@ alloc_qpairs(struct bench_context *bench)
 		struct spdk_nvme_io_qpair_opts qpair_opts;
 
 		worker->worker_id = (uint32_t)worker_idx;
+		worker->thread_started = false;
 		request_queue_init(&worker->inbound_requests, bench->options.qdepth);
 		worker->slot_array = calloc(bench->options.qdepth, sizeof(*worker->slot_array));
 		worker->free_slot_ids = calloc(bench->options.qdepth, sizeof(*worker->free_slot_ids));
@@ -519,7 +528,7 @@ producer_main(void *arg)
 		} else if (global_bench.options.workload == WORKLOAD_RANDWRITE) {
 			request->is_write = true;
 		} else {
-			request->is_write = (rand_r(&seed) % 100) < (unsigned)global_bench.options.write_pct;
+			request->is_write = (rand_r(&seed) % 100) < global_bench.options.write_pct;
 		}
 
 		request_queue_push_blocking(&global_bench.pending_requests, request);
@@ -632,7 +641,7 @@ main(int argc, char **argv)
 	global_bench.options.runtime_sec = DEFAULT_RUNTIME_SEC;
 	global_bench.options.pending_depth = DEFAULT_PENDING_DEPTH;
 	global_bench.options.write_pct = DEFAULT_WRITE_PCT;
-	global_bench.options.workload = WORKLOAD_RANDRW;
+	global_bench.options.workload = DEFAULT_WORKLOAD;
 	global_bench.options.traddr[0] = '\0';
 
 	if (parse_args(argc, argv, &global_bench.options) != 0) {
@@ -673,6 +682,7 @@ main(int argc, char **argv)
 			rc = 1;
 			goto out;
 		}
+		global_bench.qpair_workers[i].thread_started = true;
 		qpair_threads_started++;
 	}
 
@@ -695,6 +705,7 @@ main(int argc, char **argv)
 	for (i = 0; i < global_bench.options.mshr_threads; i++) {
 		if (producer_args[i].started) {
 			pthread_join(producer_args[i].thread, NULL);
+			producer_args[i].started = false;
 		}
 	}
 
@@ -704,7 +715,10 @@ main(int argc, char **argv)
 	}
 
 	for (i = 0; i < global_bench.options.qpairs; i++) {
-		pthread_join(global_bench.qpair_workers[i].thread, NULL);
+		if (global_bench.qpair_workers[i].thread_started) {
+			pthread_join(global_bench.qpair_workers[i].thread, NULL);
+			global_bench.qpair_workers[i].thread_started = false;
+		}
 	}
 	qpair_threads_started = 0;
 
@@ -729,6 +743,7 @@ out:
 		for (i = 0; i < global_bench.options.mshr_threads; i++) {
 			if (producer_args[i].started) {
 				pthread_join(producer_args[i].thread, NULL);
+				producer_args[i].started = false;
 			}
 		}
 		free(producer_args);
@@ -742,7 +757,10 @@ out:
 	}
 
 	for (i = 0; i < qpair_threads_started; i++) {
-		pthread_join(global_bench.qpair_workers[i].thread, NULL);
+		if (global_bench.qpair_workers[i].thread_started) {
+			pthread_join(global_bench.qpair_workers[i].thread, NULL);
+			global_bench.qpair_workers[i].thread_started = false;
+		}
 	}
 
 	if (global_bench.pending_requests.capacity > 0) {
